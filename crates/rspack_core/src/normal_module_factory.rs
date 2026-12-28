@@ -1,18 +1,16 @@
 use std::{
   borrow::Cow,
   fmt::Write,
-  sync::{Arc, LazyLock, UniqueArc},
+  sync::{Arc, UniqueArc},
 };
 
 use derive_more::Debug;
-use memchr::{memchr, memmem, memrchr};
 use rspack_error::{Result, error};
 use rspack_hook::define_hook;
 use rspack_loader_runner::{
   Loader, LoaderMetadata, LoaderMetadataList, Scheme, get_scheme, parse_resource,
 };
-use rspack_paths::{InternedPathSet, Utf8PathExt};
-use rspack_util::identifier::{split_at_query_mark, strip_zero_width_space_for_fragment};
+use rspack_paths::InternedPathSet;
 use smallvec::SmallVec;
 
 use crate::{
@@ -22,7 +20,10 @@ use crate::{
   ModuleRuleEnforce, ModuleRuleOptions, ModuleRuleUse, ModuleRuleUseLoader, ModuleType,
   ParserAndGenerator, ParserOptions, RawModule, ResolveArgs, ResolveResult, Resolver,
   ResolverFactory, ResourceData, RunnerContext, RuntimeGlobals, SharedPluginDriver,
-  diagnostics::EmptyDependency, module_rules_matcher, request::RuleLoaders, resolve,
+  diagnostics::EmptyDependency,
+  module_rules_matcher,
+  request::{InlineLoader, ModuleSpecifier, Request, RuleLoaders},
+  resolve,
 };
 
 define_hook!(NormalModuleFactoryBeforeResolve: SeriesBail(data: &mut ModuleFactoryCreateData) -> bool,tracing=false, intercept = true);
@@ -97,11 +98,6 @@ impl ModuleFactory for NormalModuleFactory {
   }
 }
 
-const EXCLAMATION: char = '!';
-const DOT: char = '.';
-const SLASH: char = '/';
-const QUESTION_MARK: char = '?';
-
 impl NormalModuleFactory {
   pub fn new(
     options: Arc<CompilerOptions>,
@@ -167,86 +163,23 @@ impl NormalModuleFactory {
     let plugin_driver = &self.plugin_driver;
     let loader_resolver = &self.loader_resolver;
 
-    let mut match_resource_data = None;
-    let mut match_module_type = None;
-    let mut inline_loaders = vec![];
-    let mut rule_loaders = RuleLoaders::All;
-
-    let mut scheme = get_scheme(&raw_request);
     let context_scheme = get_scheme(context.as_str());
-    let mut unresolved_resource = raw_request.as_str();
-    // Only match resources and inline loaders can change the request here.
-    // Empty requests still need the validation below.
-    if scheme.is_none() && (raw_request.is_empty() || raw_request.contains(EXCLAMATION)) {
-      let mut request_without_match_resource = raw_request.as_str();
-      request_without_match_resource = {
-        if let Some((resource, full_matched)) = match_resource(request_without_match_resource) {
-          let match_resource = {
-            let mut chars = resource.chars();
-            let first_char = chars.next();
-            let second_char = chars.next();
-
-            if matches!(first_char, Some(DOT))
-              && (matches!(second_char, Some(SLASH))
-                || (matches!(second_char, Some(DOT)) && matches!(chars.next(), Some(SLASH))))
-            {
-              // if matchResources startsWith ../ or ./
-              data
-                .context
-                .as_path()
-                .join(resource)
-                .absolutize()
-                .into_owned()
-                .into_string()
-            } else {
-              resource.to_owned()
-            }
-          };
-
-          match_resource_data = Some(ResourceData::parse_match_resource(match_resource));
-
-          // e.g. ./index.js!=!
-          let whole_matched = full_matched;
-
-          match request_without_match_resource
-            .char_indices()
-            .nth(whole_matched.chars().count())
-          {
-            Some((pos, _)) => {
-              let request = &request_without_match_resource[pos..];
-              scheme = get_scheme(request);
-              request
-            }
-            None => {
-              unreachable!("Invalid dependency: {:?}", &data.dependencies[0])
-            }
-          }
-        } else {
-          request_without_match_resource
-        }
-      };
-
-      if scheme.is_none() && context_scheme.is_none() {
-        if request_without_match_resource.is_empty() {
-          return Err(EmptyDependency::new(dependency_range).into());
-        }
-        let (prefix, request) = RuleLoaders::split_prefix(request_without_match_resource);
-        rule_loaders = prefix;
-        (inline_loaders, unresolved_resource) = split_loader_request(request);
-        scheme = get_scheme(unresolved_resource);
-      } else {
-        unresolved_resource = request_without_match_resource;
-      }
+    let request = raw_request.parts(&context_scheme);
+    if request.is_empty() && context_scheme.is_none() {
+      return Err(EmptyDependency::new(dependency_range).into());
     }
+    let (match_resource_data, match_module_type) = request.match_resource_data(&context);
+    let rule_loaders = request.rule_loaders;
+    let unresolved_resource = request.resource.as_str();
 
-    let resource_data = if !scheme.is_none() {
+    let resource_data = if let ModuleSpecifier::Uri(scheme) = &request.resource.specifier {
       // resource with scheme
       let mut resource_data =
         UniqueArc::new(ResourceData::parse_raw(unresolved_resource.to_owned()));
       plugin_driver
         .normal_module_factory_hooks
         .resolve_for_scheme
-        .call(data, &mut resource_data, &scheme)
+        .call(data, &mut resource_data, scheme)
         .await?;
       resource_data
     } else if !context_scheme.is_none()
@@ -266,7 +199,7 @@ impl NormalModuleFactory {
       resource_data
     } else {
       // resource without scheme and without path
-      if unresolved_resource.is_empty() || unresolved_resource.starts_with(QUESTION_MARK) {
+      if matches!(request.resource.specifier, ModuleSpecifier::Empty) {
         UniqueArc::new(ResourceData::parse_raw(unresolved_resource.to_owned()))
       } else {
         // resource without scheme and with path
@@ -339,22 +272,12 @@ module.exports = "data:,";
       }
     };
 
-    let effect_indices = if let Some(match_resource_data) = &mut match_resource_data
-      && let Some((module, module_type)) = match_ext(match_resource_data.resource())
-    {
-      match_module_type = Some(module_type.into());
-      *match_resource_data = ResourceData::parse_match_resource(module.to_owned());
-
+    let effect_indices = if match_module_type.is_some() {
       ModuleRuleEffectIndices::new()
     } else {
-      //TODO: with contextScheme
       self
         .match_rule_effects(
-          if let Some(match_resource_data) = match_resource_data.as_ref() {
-            match_resource_data
-          } else {
-            &resource_data
-          },
+          match_resource_data.as_ref().unwrap_or(&resource_data),
           data.dependencies[0].as_ref(),
           data.issuer.as_deref(),
           data.issuer_layer.as_deref(),
@@ -362,9 +285,9 @@ module.exports = "data:,";
         .await?
     };
     let module_options = &self.options.module;
-    let mut resolved_inline_loaders = Vec::with_capacity(inline_loaders.len());
-    for r in inline_loaders {
-      let l = resolve_inline_loader(r, module_options);
+    let mut resolved_inline_loaders = SmallVec::<[ResolvedLoader; 1]>::new();
+    for loader in request.inline_loaders() {
+      let l = resolve_inline_loader(loader, module_options);
       resolved_inline_loaders.push(
         resolve_each_with_resolved_metadata(plugin_driver, &context, loader_resolver, &l, data)
           .await?,
@@ -454,7 +377,7 @@ module.exports = "data:,";
 
       // With matchResource, inline loaders follow the normal loaders.
       if match_resource_data.is_none() {
-        all_loaders.append(&mut resolved_inline_loaders);
+        all_loaders.extend(resolved_inline_loaders.drain(..));
       }
 
       for l in normal_loaders.iter().flat_map(|loaders| loaders.iter()) {
@@ -705,19 +628,13 @@ fn stringify_resolved_loaders_and_resource(
   request
 }
 
-fn extract_loader_reference_ident(loader_request: &str) -> Option<Cow<'_, str>> {
-  // Like the JS loader runner, treat '#' as part of the loader query.
-  let (_, query) = split_at_query_mark(loader_request);
-  let ident = query?.strip_prefix("??")?;
-  let ident = strip_zero_width_space_for_fragment(ident);
-  (!ident.is_empty()).then_some(ident)
-}
-
 fn resolve_inline_loader<'a>(
-  loader_request: &str,
+  loader: InlineLoader<'_>,
   module_options: &'a ModuleOptions,
 ) -> Cow<'a, ModuleRuleUseLoader> {
-  let reference = extract_loader_reference_ident(loader_request)
+  let loader_request = loader.as_str();
+  let reference = loader
+    .ident()
     .and_then(|ident| module_options.get_loader_reference(ident.as_ref()));
   if let Some(reference) = reference {
     if reference.loader == loader_request {
@@ -743,7 +660,7 @@ fn resolve_loader_reference<'a>(
   if loader.ident.is_some() {
     return Cow::Borrowed(loader);
   }
-  let Some(ident) = extract_loader_reference_ident(&loader.loader) else {
+  let Some(ident) = InlineLoader::parse(&loader.loader).ident() else {
     return Cow::Borrowed(loader);
   };
   let Some(reference) = module_options.get_loader_reference(ident.as_ref()) else {
@@ -796,7 +713,7 @@ async fn resolve_each_with_metadata(
 
 #[derive(Debug)]
 pub struct NormalModuleCreateData {
-  pub raw_request: String,
+  pub raw_request: Request,
   pub request: String,
   pub user_request: String,
   pub module_type: ModuleType,
@@ -830,91 +747,6 @@ impl NormalModuleCreateData {
       Some(parsed.path),
       parsed.query,
       parsed.fragment,
-    );
-  }
-}
-
-fn split_loader_request(mut input: &str) -> (Vec<&str>, &str) {
-  let mut loaders = Vec::new();
-  while let Some(end) = memchr(b'!', input.as_bytes()) {
-    loaders.push(&input[..end]);
-    // Consecutive separators form one split point.
-    let rest = &input[end + 1..];
-    let skip = rest
-      .as_bytes()
-      .iter()
-      .take_while(|&&byte| byte == b'!')
-      .count();
-    input = &rest[skip..];
-  }
-  (loaders, input)
-}
-
-fn match_resource(input: &str) -> Option<(&str, &str)> {
-  let end = memchr(b'!', input.as_bytes())?;
-  if end == 0 {
-    return None;
-  }
-  let rest = input[end..].strip_prefix("!=!")?;
-  Some((&input[..end], &input[..input.len() - rest.len()]))
-}
-
-fn match_ext(input: &str) -> Option<(&str, &str)> {
-  static MARKERS: LazyLock<[memmem::Finder<'static>; 2]> = LazyLock::new(|| {
-    [
-      memmem::Finder::new(b".rspack["),
-      memmem::Finder::new(b".webpack["),
-    ]
-  });
-
-  let input = input.strip_suffix(']')?;
-  let bytes = input.as_bytes();
-  // A suffix can only start after the previous closing bracket.
-  let suffix_start = memrchr(b']', bytes).map_or(0, |index| index + 1);
-  for marker in MARKERS.iter() {
-    if let Some(start) = marker.find(&bytes[suffix_start..]) {
-      let start = suffix_start + start;
-      let module_type = &input[start + marker.needle().len()..];
-      if !module_type.is_empty() {
-        return Some((&input[..start], module_type));
-      }
-    }
-  }
-  None
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-  #[test]
-  fn test_split_loader_request() {
-    assert_eq!(split_loader_request("./index.js"), (vec![], "./index.js"));
-    assert_eq!(split_loader_request("a!b"), (vec!["a"], "b"));
-    assert_eq!(split_loader_request("a!!b"), (vec!["a"], "b"));
-    assert_eq!(split_loader_request("!!a!!a!!"), (vec!["", "a", "a"], ""));
-  }
-
-  #[test]
-  fn test_match_ext() {
-    assert!(match_ext("foo.webpack[type/javascript]").is_some());
-    let cap = match_ext("foo.webpack[type/javascript]").unwrap();
-
-    assert_eq!(cap, ("foo", "type/javascript"));
-
-    assert_eq!(
-      match_ext("foo.css.webpack[javascript/auto]"),
-      Some(("foo.css", "javascript/auto"))
-    );
-
-    // Test .rspack support
-    assert!(match_ext("foo.rspack[type/javascript]").is_some());
-    let cap = match_ext("foo.rspack[type/javascript]").unwrap();
-
-    assert_eq!(cap, ("foo", "type/javascript"));
-
-    assert_eq!(
-      match_ext("foo.css.rspack[javascript/auto]"),
-      Some(("foo.css", "javascript/auto"))
     );
   }
 }

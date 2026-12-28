@@ -78,8 +78,11 @@ pub use init_fragment::*;
 mod module_factory;
 pub use module_factory::*;
 mod normal_module_factory;
-mod request;
 pub use normal_module_factory::*;
+mod request;
+pub use request::{
+  InlineLoader, ModuleSpecifier, Request, RequestParts, ResourceRequest, RuleLoaders,
+};
 mod ignore_error_module_factory;
 pub use ignore_error_module_factory::*;
 mod self_module_factory;
