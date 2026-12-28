@@ -22,7 +22,7 @@ use crate::{
   ModuleRuleEnforce, ModuleRuleOptions, ModuleRuleUse, ModuleRuleUseLoader, ModuleType,
   ParserAndGenerator, ParserOptions, RawModule, ResolveArgs, ResolveResult, Resolver,
   ResolverFactory, ResourceData, RunnerContext, RuntimeGlobals, SharedPluginDriver,
-  diagnostics::EmptyDependency, module_rules_matcher, resolve,
+  diagnostics::EmptyDependency, module_rules_matcher, request::RuleLoaders, resolve,
 };
 
 define_hook!(NormalModuleFactoryBeforeResolve: SeriesBail(data: &mut ModuleFactoryCreateData) -> bool,tracing=false, intercept = true);
@@ -97,7 +97,6 @@ impl ModuleFactory for NormalModuleFactory {
   }
 }
 
-const HYPHEN: char = '-';
 const EXCLAMATION: char = '!';
 const DOT: char = '.';
 const SLASH: char = '/';
@@ -171,9 +170,7 @@ impl NormalModuleFactory {
     let mut match_resource_data = None;
     let mut match_module_type = None;
     let mut inline_loaders = vec![];
-    let mut no_pre_auto_loaders = false;
-    let mut no_auto_loaders = false;
-    let mut no_pre_post_auto_loaders = false;
+    let mut rule_loaders = RuleLoaders::All;
 
     let mut scheme = get_scheme(&raw_request);
     let context_scheme = get_scheme(context.as_str());
@@ -230,33 +227,11 @@ impl NormalModuleFactory {
       };
 
       if scheme.is_none() && context_scheme.is_none() {
-        let mut request = request_without_match_resource.chars();
-        let first_char = request.next();
-        let second_char = request.next();
-
-        if first_char.is_none() {
+        if request_without_match_resource.is_empty() {
           return Err(EmptyDependency::new(dependency_range).into());
         }
-
-        // See: https://webpack.js.org/concepts/loaders/#inline
-        no_pre_auto_loaders =
-          matches!(first_char, Some(HYPHEN)) && matches!(second_char, Some(EXCLAMATION));
-        no_auto_loaders = no_pre_auto_loaders || matches!(first_char, Some(EXCLAMATION));
-        no_pre_post_auto_loaders =
-          matches!(first_char, Some(EXCLAMATION)) && matches!(second_char, Some(EXCLAMATION));
-
-        let request = match request_without_match_resource.char_indices().nth({
-          if no_pre_auto_loaders || no_pre_post_auto_loaders {
-            2
-          } else if no_auto_loaders {
-            1
-          } else {
-            0
-          }
-        }) {
-          Some((pos, _)) => &request_without_match_resource[pos..],
-          None => request_without_match_resource,
-        };
+        let (prefix, request) = RuleLoaders::split_prefix(request_without_match_resource);
+        rule_loaders = prefix;
         (inline_loaders, unresolved_resource) = split_loader_request(request);
         scheme = get_scheme(unresolved_resource);
       } else {
@@ -441,24 +416,21 @@ module.exports = "data:,";
           }
         };
 
+        if !rule_loaders.includes(&effect.enforce) {
+          continue;
+        }
         match effect.enforce {
           ModuleRuleEnforce::Pre => {
-            if !no_pre_auto_loaders && !no_pre_post_auto_loaders {
-              pre_len += rule_use.len();
-              pre_loaders.push(rule_use);
-            }
+            pre_len += rule_use.len();
+            pre_loaders.push(rule_use);
           }
           ModuleRuleEnforce::Normal => {
-            if !no_auto_loaders && !no_pre_auto_loaders {
-              normal_len += rule_use.len();
-              normal_loaders.push(rule_use);
-            }
+            normal_len += rule_use.len();
+            normal_loaders.push(rule_use);
           }
           ModuleRuleEnforce::Post => {
-            if !no_pre_post_auto_loaders {
-              post_len += rule_use.len();
-              post_loaders.push(rule_use);
-            }
+            post_len += rule_use.len();
+            post_loaders.push(rule_use);
           }
         }
       }
@@ -546,7 +518,7 @@ module.exports = "data:,";
       resolved_extract_source_map = effect.extract_source_map.or(resolved_extract_source_map);
     }
     // Like webpack, `!!` also disables Rule.type, but preserves an explicit matchResource type.
-    let resolved_module_type = if no_pre_post_auto_loaders {
+    let resolved_module_type = if rule_loaders == RuleLoaders::None {
       match_module_type
     } else {
       rule_module_type.or(match_module_type)
