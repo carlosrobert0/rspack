@@ -707,6 +707,11 @@ impl DependencyConditionFn for ESMImportSideEffectDependencyCondition {
     _exports_info_artifact: &ExportsInfoArtifact,
   ) -> ConnectionState {
     let id = *conn.module_identifier();
+    if let Some(origin) = conn.original_module_identifier
+      && side_effects_state_artifact.is_side_effects_preserved(&id, &origin)
+    {
+      return ConnectionState::Active(true);
+    }
     if let Some(state) = side_effects_state_artifact.module_evaluation_side_effects_state(&id) {
       return state;
     }
@@ -730,13 +735,19 @@ impl DependencyCodeGeneration for ESMImportSideEffectDependency {
     &self,
     hasher: &mut RspackHasher,
     compilation: &rspack_core::Compilation,
-    _runtime: Option<&RuntimeSpec>,
+    runtime: Option<&RuntimeSpec>,
   ) {
     // A deferred target emits nothing; a missing target emits an error.
-    compilation
-      .get_module_graph()
-      .is_lazy_dependency(&self.id)
-      .hash(hasher);
+    let module_graph = compilation.get_module_graph();
+    module_graph.is_lazy_dependency(&self.id).hash(hasher);
+    if compilation
+      .build_module_graph_artifact
+      .side_effects_state_artifact
+      .is_side_effects_preservation_tracking_enabled()
+      && let Some(conn) = module_graph.connection_by_dependency_id(&self.id)
+    {
+      super::hash_esm_connection(conn, None, hasher, compilation, runtime);
+    }
   }
 
   fn dependency_template(&self) -> Option<DependencyTemplateType> {

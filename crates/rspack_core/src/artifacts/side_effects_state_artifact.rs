@@ -1,11 +1,18 @@
 use std::{
+  collections::hash_map::Entry,
   ops::{Deref, DerefMut},
   sync::Arc,
 };
 
-use rspack_collections::IdentifierMap;
+use rspack_collections::{IdentifierMap, IdentifierSet};
 
 use crate::{ConnectionState, Module, ModuleIdentifier, OptimizationBailoutItem};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SideEffectsPreserveScope {
+  Global,
+  Scoped(Arc<IdentifierSet>),
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct SideEffectsState {
@@ -18,6 +25,8 @@ pub struct SideEffectsState {
 pub struct SideEffectsStateArtifact {
   states: IdentifierMap<SideEffectsState>,
   module_evaluation_states: Arc<IdentifierMap<ConnectionState>>,
+  preserved_modules: IdentifierMap<SideEffectsPreserveScope>,
+  track_preserved_side_effects: bool,
 }
 
 impl Deref for SideEffectsStateArtifact {
@@ -39,6 +48,8 @@ impl From<IdentifierMap<SideEffectsState>> for SideEffectsStateArtifact {
     Self {
       states: value,
       module_evaluation_states: Default::default(),
+      preserved_modules: Default::default(),
+      track_preserved_side_effects: false,
     }
   }
 }
@@ -54,6 +65,8 @@ impl FromIterator<(ModuleIdentifier, SideEffectsState)> for SideEffectsStateArti
     Self {
       states: IdentifierMap::from_iter(iter),
       module_evaluation_states: Default::default(),
+      preserved_modules: Default::default(),
+      track_preserved_side_effects: false,
     }
   }
 }
@@ -82,6 +95,78 @@ impl SideEffectsStateArtifact {
     states: IdentifierMap<ConnectionState>,
   ) {
     self.module_evaluation_states = Arc::new(states);
+  }
+
+  /// Registers a module whose side-effects boundary must be preserved during
+  /// dependency optimization, either globally or for a scoped set of origin modules.
+  pub fn preserve_side_effects(
+    &mut self,
+    module_identifier: ModuleIdentifier,
+    scope: SideEffectsPreserveScope,
+  ) {
+    match self.preserved_modules.entry(module_identifier) {
+      Entry::Vacant(entry) => {
+        entry.insert(scope);
+      }
+      Entry::Occupied(mut entry) => match (entry.get_mut(), scope) {
+        (SideEffectsPreserveScope::Global, _) => {}
+        (existing, SideEffectsPreserveScope::Global) => {
+          *existing = SideEffectsPreserveScope::Global;
+        }
+        (
+          SideEffectsPreserveScope::Scoped(existing),
+          SideEffectsPreserveScope::Scoped(incoming),
+        ) => {
+          if Arc::ptr_eq(existing, &incoming) || incoming.is_subset(existing) {
+            return;
+          }
+          if existing.is_subset(&incoming) {
+            *existing = incoming;
+            return;
+          }
+          Arc::make_mut(existing).extend(incoming.iter().copied());
+        }
+      },
+    }
+  }
+
+  /// Opts this compilation into per-dependency side-effects preservation hashing.
+  /// Plugins that may register preserved modules should call this unconditionally
+  /// (even when zero modules are preserved in the current build) so hashes stay
+  /// stable across 0 <-> N watch transitions while non-preserving builds pay zero cost.
+  pub fn enable_side_effects_preservation_tracking(&mut self) {
+    self.track_preserved_side_effects = true;
+  }
+
+  pub fn is_side_effects_preservation_tracking_enabled(&self) -> bool {
+    self.track_preserved_side_effects || !self.preserved_modules.is_empty()
+  }
+
+  pub fn preserved_side_effects(&self) -> &IdentifierMap<SideEffectsPreserveScope> {
+    &self.preserved_modules
+  }
+
+  pub fn is_side_effects_globally_preserved(&self, module_identifier: &ModuleIdentifier) -> bool {
+    matches!(
+      self.preserved_modules.get(module_identifier),
+      Some(SideEffectsPreserveScope::Global)
+    )
+  }
+
+  pub fn is_side_effects_preserved(
+    &self,
+    module_identifier: &ModuleIdentifier,
+    origin_module: &ModuleIdentifier,
+  ) -> bool {
+    match self.preserved_modules.get(module_identifier) {
+      Some(SideEffectsPreserveScope::Global) => true,
+      Some(SideEffectsPreserveScope::Scoped(origins)) => origins.contains(origin_module),
+      None => false,
+    }
+  }
+
+  pub fn has_any_side_effects_preservation(&self, module_identifier: &ModuleIdentifier) -> bool {
+    self.preserved_modules.contains_key(module_identifier)
   }
 }
 

@@ -1648,7 +1648,11 @@ impl Module for ConcatenatedModule {
               let target_module = module_graph
                 .module_by_identifier(&info.module)
                 .expect("should have module");
-              runtime_template.module_side_effects_annotation(compilation, target_module.as_ref())
+              runtime_template.module_side_effects_annotation(
+                compilation,
+                target_module.as_ref(),
+                None,
+              )
             } else {
               ""
             };
@@ -1803,35 +1807,56 @@ impl Module for ConcatenatedModule {
       &compilation.exports_info_artifact,
     );
 
+    let track_external_pure = compilation.options.output.module
+      && compilation
+        .build_module_graph_artifact
+        .side_effects_state_artifact
+        .is_side_effects_preservation_tracking_enabled();
     let tasks = rayon::current_num_threads().saturating_mul(4).max(1);
     let batch_size = concatenation_entries.len().div_ceil(tasks).max(1);
     let hashes = rspack_parallel::scope::<_, Result<Vec<_>>>(|token| {
       for batch in concatenation_entries.chunks(batch_size) {
-        let s = unsafe { token.used((batch, compilation, generation_runtime)) };
+        let s =
+          unsafe { token.used((batch, compilation, generation_runtime, track_external_pure)) };
 
-        s.spawn(|(batch, compilation, generation_runtime)| async move {
-          let mut batch_hashes = Vec::with_capacity(batch.len());
-          for job in batch {
-            let hash = match job {
-              ConcatenationEntry::Concatenated(e) => {
-                let digest = compilation
-                  .get_module_graph()
-                  .module_by_identifier(&e.module)
-                  .expect("should have module")
-                  .get_runtime_hash(compilation, generation_runtime)
-                  .await?;
-                Some(digest)
-              }
-              ConcatenationEntry::External(e) => ChunkGraph::get_module_id(
-                &compilation.module_ids_artifact,
-                e.module(compilation.get_module_graph()),
-              )
-              .map(|id| RspackHashDigest::from(id.as_str())),
-            };
-            batch_hashes.push(hash);
-          }
-          Ok::<Vec<_>, rspack_error::Error>(batch_hashes)
-        });
+        s.spawn(
+          |(batch, compilation, generation_runtime, track_external_pure)| async move {
+            let mut batch_hashes = Vec::with_capacity(batch.len());
+            for job in batch {
+              let entry = match job {
+                ConcatenationEntry::Concatenated(e) => {
+                  let digest = compilation
+                    .get_module_graph()
+                    .module_by_identifier(&e.module)
+                    .expect("should have module")
+                    .get_runtime_hash(compilation, generation_runtime)
+                    .await?;
+                  (Some(digest), None)
+                }
+                ConcatenationEntry::External(e) => {
+                  let module_graph = compilation.get_module_graph();
+                  let target_id = e.module(module_graph);
+                  let digest =
+                    ChunkGraph::get_module_id(&compilation.module_ids_artifact, target_id)
+                      .map(|id| RspackHashDigest::from(id.as_str()));
+                  let pure_annotation = track_external_pure
+                    .then(|| module_graph.module_by_identifier(&target_id))
+                    .flatten()
+                    .map(|target_module| {
+                      crate::is_module_side_effect_free_annotation(
+                        compilation,
+                        target_module.as_ref(),
+                        None,
+                      )
+                    });
+                  (digest, pure_annotation)
+                }
+              };
+              batch_hashes.push(entry);
+            }
+            Ok::<Vec<_>, rspack_error::Error>(batch_hashes)
+          },
+        );
       }
     })
     .await
@@ -1840,8 +1865,11 @@ impl Module for ConcatenatedModule {
     .collect::<Result<Vec<_>>>()?;
 
     for batch in hashes {
-      for hash in batch? {
+      for (hash, pure_annotation) in batch? {
         hash.hash(&mut hasher);
+        if let Some(pure) = pure_annotation {
+          pure.hash(&mut hasher);
+        }
       }
     }
     module_update_hash(self, &mut hasher, compilation, generation_runtime);

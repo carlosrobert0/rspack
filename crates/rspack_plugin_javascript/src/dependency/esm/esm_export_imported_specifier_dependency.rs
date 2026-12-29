@@ -1180,6 +1180,20 @@ impl DependencyCodeGeneration for ESMExportImportedSpecifierDependency {
     // generated reexport code when the target const changes.
     let module_graph = compilation.get_module_graph();
     module_graph.is_lazy_dependency(&self.id).hash(hasher);
+    if compilation
+      .build_module_graph_artifact
+      .side_effects_state_artifact
+      .is_side_effects_preservation_tracking_enabled()
+      && let Some(conn) = module_graph.connection_by_dependency_id(&self.id)
+    {
+      super::hash_esm_connection(
+        conn,
+        Some(self.get_ids(module_graph)),
+        hasher,
+        compilation,
+        runtime,
+      );
+    }
     let ExportMode::NormalReexport(mode) = self.get_mode(
       module_graph,
       runtime,

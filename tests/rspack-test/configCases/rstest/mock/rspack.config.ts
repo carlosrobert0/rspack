@@ -233,6 +233,80 @@ const rstestEntry = (
   };
 };
 
+const getEntryModules = (
+  compilation: Parameters<
+    Parameters<Compiler['hooks']['done']['tap']>[1]
+  >[0]['compilation'],
+  name: string,
+) => {
+  const ep = compilation.entrypoints.get(name);
+  if (!ep) throw new Error(`Expected entrypoint ${name}`);
+  return new Set(
+    ep.chunks.flatMap((chunk) =>
+      compilation.chunkGraph
+        .getChunkModules(chunk)
+        .map((m) => m.nameForCondition()),
+    ),
+  );
+};
+
+const getSpecifierTargets = (
+  compilation: Parameters<
+    Parameters<Compiler['hooks']['done']['tap']>[1]
+  >[0]['compilation'],
+  resourcePath: string,
+) => {
+  const mod = [...compilation.modules].find(
+    (m) => m.nameForCondition() === resourcePath,
+  );
+  if (!mod) throw new Error(`Expected module ${resourcePath}`);
+  return new Set(
+    compilation.moduleGraph
+      .getOutgoingConnections(mod)
+      .filter((c) => c.dependency?.type === 'esm import specifier')
+      .map((c) => c.module?.nameForCondition()),
+  );
+};
+
+const scopedMultiEntry = (
+  name: string,
+  entry: Configuration['entry'],
+  rstestPluginOptions: Partial<ConstructorParameters<typeof RstestPlugin>[0]>,
+  assert: (
+    compilation: Parameters<
+      Parameters<Compiler['hooks']['done']['tap']>[1]
+    >[0]['compilation'],
+    context: string,
+  ) => void,
+  extra: Partial<Configuration> = {},
+): Configuration => {
+  const config = rstestEntry(
+    './lazyBarrelImportActualMocked.js',
+    rstestPluginOptions,
+  );
+  return {
+    ...config,
+    ...extra,
+    entry,
+    output: { filename: '[name].js', ...extra.output },
+    optimization: {
+      ...config.optimization,
+      sideEffects: true,
+      providedExports: true,
+      minimize: false,
+      ...extra.optimization,
+    },
+    plugins: [
+      ...(config.plugins ?? []),
+      definePlugin((compiler) => {
+        compiler.hooks.done.tap(name, (stats) => {
+          assert(stats.compilation, compiler.context);
+        });
+      }),
+    ],
+  };
+};
+
 const lazyBarrelEntry = (
   entry: string,
   {
@@ -453,4 +527,132 @@ export default defineConfig([
       ],
     };
   })(),
+  // Scoped mock side effects: multi-entry mock-actual / { mock: true } vs unmocked
+  scopedMultiEntry(
+    'AssertScopedMockLazyBarrel',
+    {
+      scopedMockActual: './lazyBarrelImportActualMocked.js',
+      scopedMockFull: './lazyBarrelMockFull.js',
+      scopedUnmocked: './lazyBarrelImportActualUnmocked.js',
+    },
+    { scopedMockSideEffects: true },
+    (compilation, context) => {
+      const barrelIndex = path.resolve(context, 'src/lazy-barrel/index.js');
+      const iconA = path.resolve(context, 'src/lazy-barrel/iconA.js');
+      const iconB = path.resolve(context, 'src/lazy-barrel/iconB.js');
+      expect(
+        getEntryModules(compilation, 'scopedMockActual').has(barrelIndex),
+      ).toBe(true);
+      expect(
+        getEntryModules(compilation, 'scopedMockFull').has(barrelIndex),
+      ).toBe(true);
+      const unmocked = getEntryModules(compilation, 'scopedUnmocked');
+      expect(unmocked.has(iconA)).toBe(true);
+      expect(unmocked.has(barrelIndex)).toBe(false);
+      expect(unmocked.has(iconB)).toBe(false);
+    },
+  ),
+  // Scoped mock side effects: multi-hop, export *, export * as NS, indirect helper, circular barrel
+  scopedMultiEntry(
+    'AssertScopedMultiHop',
+    {
+      scopedMultiHopMocked: './scopedMultiHopMocked.js',
+      scopedMultiHopUnmocked: './scopedMultiHopUnmocked.js',
+    },
+    { scopedMockSideEffects: true },
+    (compilation, context) => {
+      const top = path.resolve(context, 'src/scoped-mock/top.js');
+      const mid = path.resolve(context, 'src/scoped-mock/mid.js');
+      const leaf = path.resolve(context, 'src/scoped-mock/leaf.js');
+      expect(
+        getEntryModules(compilation, 'scopedMultiHopMocked').has(mid),
+      ).toBe(true);
+      const unmocked = getEntryModules(compilation, 'scopedMultiHopUnmocked');
+      expect(unmocked.has(leaf)).toBe(true);
+      expect(unmocked.has(top)).toBe(false);
+      expect(unmocked.has(mid)).toBe(false);
+    },
+  ),
+  // globalEntries (setup mock + setup dynamic import) & omitted backward-compat
+  ...[
+    {
+      prefix: 'scopedGlobalEntries',
+      pluginOpts: {
+        scopedMockSideEffects: { globalEntries: ['scopedGlobalEntriesSetup'] },
+      },
+      checkSetupDynamicComp: true,
+    },
+    {
+      prefix: 'scopedLegacyDefault',
+      pluginOpts: {},
+      checkSetupDynamicComp: false,
+    },
+  ].map(({ prefix, pluginOpts, checkSetupDynamicComp }) =>
+    scopedMultiEntry(
+      `Assert_${prefix}`,
+      {
+        [`${prefix}Setup`]: './scopedSetupGlobal.js',
+        [`${prefix}MockMid`]: './scopedSetupMockMid.js',
+        [`${prefix}Unmocked`]: './scopedSetupUnmocked.js',
+      },
+      pluginOpts,
+      (compilation, context) => {
+        const barrelIndex = path.resolve(context, 'src/lazy-barrel/index.js');
+        const mid = path.resolve(context, 'src/scoped-mock/mid.js');
+        const setupComp = path.resolve(context, 'src/scoped-mock/setupComp.js');
+        expect(
+          getEntryModules(compilation, `${prefix}Unmocked`).has(barrelIndex),
+        ).toBe(true);
+        if (checkSetupDynamicComp) {
+          expect(getSpecifierTargets(compilation, setupComp).has(mid)).toBe(
+            true,
+          );
+        }
+      },
+    ),
+  ),
+  // dependOn conservative Global fallback
+  scopedMultiEntry(
+    'AssertScopedDependOnFallback',
+    {
+      scopedDependOnBase: './scopedSetupGlobal.js',
+      scopedDependOnApp: {
+        import: './scopedDependOnApp.js',
+        dependOn: 'scopedDependOnBase',
+      },
+    },
+    { scopedMockSideEffects: true },
+    (compilation, context) => {
+      const barrelIndex = path.resolve(context, 'src/lazy-barrel/index.js');
+      const appEntry = path.resolve(context, 'scopedDependOnApp.js');
+      expect(getSpecifierTargets(compilation, appEntry).has(barrelIndex)).toBe(
+        true,
+      );
+    },
+  ),
+  // optimization.sideEffects: true with experiments.pureFunctions: false (Global vs Scoped)
+  ...[
+    { prefix: 'scopedPureGlobal', scoped: false },
+    { prefix: 'scopedPureScoped', scoped: true },
+  ].map(({ prefix, scoped }) =>
+    scopedMultiEntry(
+      `Assert_${prefix}`,
+      {
+        [`${prefix}Mocked`]: './scopedPureTopMocked.js',
+        [`${prefix}Unmocked`]: './scopedPureTopUnmocked.js',
+      },
+      { scopedMockSideEffects: scoped },
+      (compilation, context) => {
+        const pureTop = path.resolve(context, 'src/scoped-pure-top.js');
+        const barrelIndex = path.resolve(context, 'src/lazy-barrel/index.js');
+        const mocked = getEntryModules(compilation, `${prefix}Mocked`);
+        const unmocked = getEntryModules(compilation, `${prefix}Unmocked`);
+        expect(mocked.has(pureTop)).toBe(true);
+        expect(mocked.has(barrelIndex)).toBe(true);
+        expect(unmocked.has(pureTop)).toBe(!scoped);
+        expect(unmocked.has(barrelIndex)).toBe(!scoped);
+      },
+      { experiments: { pureFunctions: false } },
+    ),
+  ),
 ]);

@@ -754,6 +754,10 @@ impl Module for NormalModule {
         return *state;
       }
 
+      if side_effects_state_artifact.is_side_effects_globally_preserved(&self.id) {
+        return ConnectionState::Active(true);
+      }
+
       if let Some(side_effect_free) = module_declared_side_effect_free(self) {
         return ConnectionState::Active(!side_effect_free);
       }

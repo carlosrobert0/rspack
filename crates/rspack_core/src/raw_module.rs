@@ -108,10 +108,13 @@ impl Module for RawModule {
     &self,
     _module_graph: &ModuleGraph,
     _module_graph_cache: &ModuleGraphCacheArtifact,
-    _side_effects_state_artifact: &SideEffectsStateArtifact,
+    side_effects_state_artifact: &SideEffectsStateArtifact,
     _module_chain: &mut SsoHashSet<ModuleIdentifier>,
     _connection_state_cache: &mut IdentifierMap<ConnectionState>,
   ) -> ConnectionState {
+    if side_effects_state_artifact.is_side_effects_globally_preserved(&self.identifier()) {
+      return ConnectionState::Active(true);
+    }
     if let Some(side_effect_free) = module_declared_side_effect_free(self) {
       return ConnectionState::Active(!side_effect_free);
     }

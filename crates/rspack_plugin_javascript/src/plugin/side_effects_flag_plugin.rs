@@ -1,5 +1,6 @@
 use std::{
   borrow::Cow,
+  collections::VecDeque,
   fmt::Debug,
   sync::{Arc, RwLock},
 };
@@ -7,27 +8,32 @@ use std::{
 use rayon::prelude::*;
 use rspack_collections::{IdentifierMap, IdentifierSet};
 use rspack_core::{
-  AsyncModulesArtifact, BoxModule, Compilation, CompilationFinishModules,
+  ArtifactExt, AsyncModulesArtifact, BoxModule, Compilation, CompilationFinishModules,
   CompilationOptimizeDependencies, ConnectionState, DependencyExtraMeta, DependencyId,
   ExportProvided, ExportsInfoArtifact, FactoryMeta, GetTargetResult, Logger, Module,
   ModuleFactoryCreateData, ModuleGraph, ModuleGraphConnection, ModuleIdentifier,
   NormalModuleFactoryModule, NormalModuleFactoryModuleData, OptimizationBailoutItem, Plugin,
   ResolvedExportInfoTarget, SideEffectsDoOptimize, SideEffectsDoOptimizeMoveTarget,
-  SideEffectsOptimizeArtifact, SideEffectsState, SideEffectsStateArtifact,
+  SideEffectsOptimizeArtifact, SideEffectsPreserveScope, SideEffectsState,
+  SideEffectsStateArtifact,
   build_module_graph::BuildModuleGraphArtifact,
   can_move_target, get_target,
   incremental::{self, IncrementalPasses, Mutation},
+  module_analyzed_side_effect_free, module_declared_side_effect_free,
 };
 use rspack_error::{Diagnostic, Result};
 use rspack_fs::FsResultToIoResultExt;
 use rspack_hook::{plugin, plugin_hook};
 use rspack_paths::{InternedPath, Utf8Path, Utf8PathBuf, Utf8PathExt};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::{
   FLAG_DEPENDENCY_EXPORTS_STAGE, JS_DEFAULT_KEYWORD, deferred_pure_check_is_impure,
-  dependency::{ESMExportImportedSpecifierDependency, ESMImportSpecifierDependency},
+  dependency::{
+    CommonJsExportRequireDependency, ESMExportImportedSpecifierDependency,
+    ESMImportSideEffectDependency, ESMImportSpecifierDependency,
+  },
 };
 
 pub static SIDE_EFFECTS_FLAG_PLUGIN_STAGE: i32 = FLAG_DEPENDENCY_EXPORTS_STAGE + 10;
@@ -298,6 +304,205 @@ async fn finish_modules(
   Ok(())
 }
 
+fn is_undeclared_analyzed_pure(
+  module: &dyn Module,
+  side_effects_state_artifact: &SideEffectsStateArtifact,
+) -> bool {
+  module_declared_side_effect_free(module).is_none()
+    && module_analyzed_side_effect_free(module, side_effects_state_artifact) == Some(true)
+}
+
+/// Propagates `Scoped` side-effects preservation upward to undeclared, analyzed-pure
+/// modules that evaluate a preserved target via `ESMImportSideEffectDependency`.
+fn propagate_scoped_side_effects_preservation(
+  module_graph: &ModuleGraph,
+  side_effects_state_artifact: &mut SideEffectsStateArtifact,
+) {
+  let mut queue: VecDeque<(ModuleIdentifier, Arc<IdentifierSet>)> = side_effects_state_artifact
+    .preserved_side_effects()
+    .iter()
+    .filter_map(|(&module, scope)| match scope {
+      SideEffectsPreserveScope::Scoped(origins) => Some((module, Arc::clone(origins))),
+      SideEffectsPreserveScope::Global => None,
+    })
+    .collect();
+  if queue.is_empty() {
+    return;
+  }
+
+  let mut visited: FxHashSet<(ModuleIdentifier, usize)> = queue
+    .iter()
+    .map(|(module, origins)| (*module, Arc::as_ptr(origins) as usize))
+    .collect();
+
+  while let Some((current, origins)) = queue.pop_front() {
+    if module_graph.module_by_identifier(&current).is_none() {
+      continue;
+    }
+    let scope_ptr = Arc::as_ptr(&origins) as usize;
+    let mut to_preserve = Vec::new();
+    for connection in module_graph.get_incoming_connections(&current) {
+      let Some(origin) = connection.original_module_identifier else {
+        continue;
+      };
+      if !origins.contains(&origin)
+        || side_effects_state_artifact.is_side_effects_globally_preserved(&origin)
+      {
+        continue;
+      }
+      if !module_graph
+        .dependency_by_id(&connection.dependency_id)
+        .is::<ESMImportSideEffectDependency>()
+      {
+        continue;
+      }
+      let Some(origin_module) = module_graph.module_by_identifier(&origin) else {
+        continue;
+      };
+      if is_undeclared_analyzed_pure(origin_module.as_ref(), side_effects_state_artifact)
+        && visited.insert((origin, scope_ptr))
+      {
+        to_preserve.push(origin);
+      }
+    }
+    for origin in to_preserve {
+      side_effects_state_artifact.preserve_side_effects(
+        origin,
+        SideEffectsPreserveScope::Scoped(Arc::clone(&origins)),
+      );
+      queue.push_back((origin, Arc::clone(&origins)));
+    }
+  }
+}
+
+fn compute_preserve_invalidation(
+  previous: &IdentifierMap<SideEffectsPreserveScope>,
+  current: &IdentifierMap<SideEffectsPreserveScope>,
+  module_graph: &ModuleGraph,
+  side_effects_state_artifact: &SideEffectsStateArtifact,
+  side_effects_true: bool,
+) -> (bool, IdentifierSet, IdentifierSet) {
+  let mut any_all = false;
+  let mut preserve_affected_targets = IdentifierSet::default();
+  let mut changed_origins = IdentifierSet::default();
+
+  for (&module, prev_scope) in previous {
+    match (prev_scope, current.get(&module)) {
+      (SideEffectsPreserveScope::Global, Some(SideEffectsPreserveScope::Global)) => {}
+      (SideEffectsPreserveScope::Scoped(a), Some(SideEffectsPreserveScope::Scoped(b))) => {
+        if Arc::ptr_eq(a, b) || a == b {
+          continue;
+        }
+        let mut has_diff = false;
+        for &origin in a.symmetric_difference(b) {
+          has_diff = true;
+          if !any_all {
+            changed_origins.insert(origin);
+          }
+        }
+        if has_diff {
+          preserve_affected_targets.insert(module);
+        }
+      }
+      (SideEffectsPreserveScope::Scoped(prev), None) => {
+        if !prev.is_empty() {
+          preserve_affected_targets.insert(module);
+          if !any_all {
+            changed_origins.extend(prev.iter().copied());
+          }
+        }
+      }
+      (SideEffectsPreserveScope::Global, _) | (_, Some(SideEffectsPreserveScope::Global)) => {
+        any_all = true;
+        preserve_affected_targets.insert(module);
+      }
+    }
+  }
+
+  for (&module, curr_scope) in current {
+    if previous.contains_key(&module) {
+      continue;
+    }
+    match curr_scope {
+      SideEffectsPreserveScope::Global => {
+        any_all = true;
+        preserve_affected_targets.insert(module);
+      }
+      SideEffectsPreserveScope::Scoped(curr) => {
+        if !curr.is_empty() {
+          preserve_affected_targets.insert(module);
+          if !any_all {
+            changed_origins.extend(curr.iter().copied());
+          }
+        }
+      }
+    }
+  }
+
+  if preserve_affected_targets.is_empty() {
+    return (false, preserve_affected_targets, IdentifierSet::default());
+  }
+
+  let mut queue: VecDeque<ModuleIdentifier> = preserve_affected_targets.iter().copied().collect();
+
+  while let Some(module) = queue.pop_front() {
+    if module_graph.module_by_identifier(&module).is_none() {
+      continue;
+    }
+    for connection in module_graph.get_incoming_connections(&module) {
+      let Some(origin) = connection.original_module_identifier else {
+        continue;
+      };
+      if preserve_affected_targets.contains(&origin) {
+        continue;
+      }
+      let dep = module_graph.dependency_by_id(&connection.dependency_id);
+      let is_reexport = dep.is::<ESMExportImportedSpecifierDependency>()
+        || dep.is::<CommonJsExportRequireDependency>();
+      let is_analyzed_pure_side_effect_importer = side_effects_true
+        && dep.is::<ESMImportSideEffectDependency>()
+        && module_graph
+          .module_by_identifier(&origin)
+          .is_some_and(|m| is_undeclared_analyzed_pure(m.as_ref(), side_effects_state_artifact));
+      if (is_reexport || is_analyzed_pure_side_effect_importer)
+        && preserve_affected_targets.insert(origin)
+      {
+        queue.push_back(origin);
+      }
+    }
+  }
+
+  let mut dirty_origins = IdentifierSet::default();
+  if any_all {
+    for target in &preserve_affected_targets {
+      if module_graph.module_by_identifier(target).is_none() {
+        continue;
+      }
+      for connection in module_graph.get_incoming_connections(target) {
+        if let Some(origin) = connection.original_module_identifier
+          && module_graph.module_by_identifier(&origin).is_some()
+        {
+          dirty_origins.insert(origin);
+        }
+      }
+    }
+  } else {
+    for origin in &changed_origins {
+      if module_graph.module_by_identifier(origin).is_none() {
+        continue;
+      }
+      if module_graph
+        .get_outgoing_connections(origin)
+        .any(|conn| preserve_affected_targets.contains(conn.module_identifier()))
+      {
+        dirty_origins.insert(*origin);
+      }
+    }
+  }
+
+  (any_all, preserve_affected_targets, dirty_origins)
+}
+
 #[plugin_hook(CompilationOptimizeDependencies for SideEffectsFlagPlugin,tracing=false)]
 async fn optimize_dependencies(
   &self,
@@ -309,6 +514,35 @@ async fn optimize_dependencies(
 ) -> Result<Option<bool>> {
   let logger = compilation.get_logger("rspack.SideEffectsFlagPlugin");
   let start = logger.time("update connections");
+
+  let side_effects_true = compilation.options.optimization.side_effects.is_true();
+  if side_effects_true
+    && !build_module_graph_artifact
+      .side_effects_state_artifact
+      .preserved_side_effects()
+      .is_empty()
+  {
+    propagate_scoped_side_effects_preservation(
+      &build_module_graph_artifact.module_graph,
+      &mut build_module_graph_artifact.side_effects_state_artifact,
+    );
+  }
+
+  let previous_preserved = side_effects_optimize_artifact.take_previous_preserved_modules();
+  let (any_all, preserve_affected_targets, dirty_origins) =
+    if SideEffectsOptimizeArtifact::should_recover(&compilation.incremental) {
+      compute_preserve_invalidation(
+        &previous_preserved,
+        build_module_graph_artifact
+          .side_effects_state_artifact
+          .preserved_side_effects(),
+        &build_module_graph_artifact.module_graph,
+        &build_module_graph_artifact.side_effects_state_artifact,
+        side_effects_true,
+      )
+    } else {
+      (false, IdentifierSet::default(), IdentifierSet::default())
+    };
 
   let (side_effects_state_map, star_passthrough_targets) = {
     let module_graph = &build_module_graph_artifact.module_graph;
@@ -355,6 +589,7 @@ async fn optimize_dependencies(
     (side_effects_state_map, star_passthrough_targets)
   };
   let module_graph = build_module_graph_artifact.get_module_graph();
+  let side_effects_state_artifact = &build_module_graph_artifact.side_effects_state_artifact;
 
   if self.analyze_side_effects_free {
     // `finish_modules` may change the side-effect state of modules that were not part of the
@@ -364,20 +599,36 @@ async fn optimize_dependencies(
   }
 
   let inner_start = logger.time("prepare connections");
-  let modules: Vec<_> = if !self.analyze_side_effects_free
+  let (modules, extra_connections): (Vec<_>, Vec<&ModuleGraphConnection>) = if !self
+    .analyze_side_effects_free
     && let Some(mutations) = compilation
       .incremental
       .mutations_read(IncrementalPasses::OPTIMIZE_DEPENDENCIES)
     && !side_effects_optimize_artifact.is_empty()
   {
     side_effects_optimize_artifact.retain(|dependency_id, do_optimize| {
-      let dep_exist = module_graph
-        .connection_by_dependency_id(dependency_id)
-        .is_some();
-      let target_module_exist = module_graph
+      let Some(conn) = module_graph.connection_by_dependency_id(dependency_id) else {
+        return false;
+      };
+      if module_graph
         .module_by_identifier(&do_optimize.target_module)
-        .is_some();
-      dep_exist && target_module_exist
+        .is_none()
+      {
+        return false;
+      }
+      let resolved = conn.module_identifier();
+      if side_effects_state_map.get(resolved).copied() != Some(ConnectionState::Active(false)) {
+        return false;
+      }
+      if preserve_affected_targets.contains(resolved)
+        && (any_all
+          || conn
+            .original_module_identifier
+            .is_some_and(|origin| dirty_origins.contains(&origin)))
+      {
+        return false;
+      }
+      true
     });
 
     fn affected_incoming_modules(
@@ -399,7 +650,7 @@ async fn optimize_dependencies(
       }
     }
 
-    let modules: IdentifierSet = mutations.iter().fold(
+    let mut modules: IdentifierSet = mutations.iter().fold(
       IdentifierSet::default(),
       |mut modules, mutation| match mutation {
         Mutation::ModuleAdd { module } | Mutation::ModuleUpdate { module } => {
@@ -417,6 +668,15 @@ async fn optimize_dependencies(
       },
     );
 
+    if any_all {
+      modules.extend(
+        preserve_affected_targets
+          .iter()
+          .copied()
+          .filter(|module| module_graph.module_by_identifier(module).is_some()),
+      );
+    }
+
     tracing::debug!(target: incremental::TRACING_TARGET, passes = %IncrementalPasses::OPTIMIZE_DEPENDENCIES, %mutations, ?modules);
     let logger = compilation.get_logger("rspack.incremental.optimizeDependencies");
     logger.log(format!(
@@ -425,15 +685,34 @@ async fn optimize_dependencies(
       module_graph.modules_len()
     ));
 
-    modules
+    let extra_connections = if !any_all && !dirty_origins.is_empty() {
+      dirty_origins
+        .iter()
+        .flat_map(|origin| module_graph.get_outgoing_connections(origin))
+        .filter(|conn| {
+          let target = conn.module_identifier();
+          preserve_affected_targets.contains(target)
+            && !modules.contains(target)
+            && side_effects_state_map.get(target).copied() == Some(ConnectionState::Active(false))
+        })
+        .collect()
+    } else {
+      Vec::new()
+    };
+
+    let modules = modules
       .into_iter()
-      .filter(|module| side_effects_state_map[module] == ConnectionState::Active(false))
-      .collect()
+      .filter(|module| {
+        side_effects_state_map.get(module).copied() == Some(ConnectionState::Active(false))
+      })
+      .collect();
+    (modules, extra_connections)
   } else {
-    side_effects_state_map
+    let modules = side_effects_state_map
       .iter()
       .filter_map(|(&module, &state)| (state == ConnectionState::Active(false)).then_some(module))
-      .collect()
+      .collect();
+    (modules, Vec::new())
   };
   logger.time_end(inner_start);
 
@@ -445,6 +724,7 @@ async fn optimize_dependencies(
         .get_incoming_connections(module)
         .collect::<Vec<_>>()
     })
+    .chain(extra_connections.into_par_iter())
     .map(|connection| {
       (
         connection.dependency_id,
@@ -453,6 +733,7 @@ async fn optimize_dependencies(
           &side_effects_state_map,
           &star_passthrough_targets,
           module_graph,
+          side_effects_state_artifact,
           exports_info_artifact,
         ),
       )
@@ -493,7 +774,8 @@ async fn optimize_dependencies(
       })
       .collect();
 
-    let module_graph = build_module_graph_artifact.get_module_graph();
+    let module_graph = &build_module_graph_artifact.module_graph;
+    let side_effects_state_artifact = &build_module_graph_artifact.side_effects_state_artifact;
     do_optimizes = new_connections
       .into_par_iter()
       .filter(|(_, module)| side_effects_state_map[module] == ConnectionState::Active(false))
@@ -504,6 +786,7 @@ async fn optimize_dependencies(
           &side_effects_state_map,
           &star_passthrough_targets,
           module_graph,
+          side_effects_state_artifact,
           exports_info_artifact,
         )
         .map(|i| (connection.dependency_id, i))
@@ -516,6 +799,31 @@ async fn optimize_dependencies(
   build_module_graph_artifact
     .side_effects_state_artifact
     .set_module_evaluation_side_effects_states(side_effects_state_map);
+
+  if !dirty_origins.is_empty()
+    && let Some(mut mutations) = compilation.incremental.mutations_write()
+  {
+    for module in dirty_origins {
+      mutations.add(Mutation::ModuleConnectionsUpdate { module });
+    }
+  }
+  if compilation
+    .incremental
+    .passes_enabled(IncrementalPasses::OPTIMIZE_DEPENDENCIES)
+    || compilation
+      .incremental
+      .passes_enabled(IncrementalPasses::BUILD_CHUNK_GRAPH)
+    || compilation
+      .incremental
+      .passes_enabled(IncrementalPasses::MODULES_HASHES)
+  {
+    side_effects_optimize_artifact.set_previous_preserved_modules(
+      build_module_graph_artifact
+        .side_effects_state_artifact
+        .preserved_side_effects()
+        .clone(),
+    );
+  }
 
   logger.time_end(start);
   logger.log(format!("optimized {do_optimized_count} connections"));
@@ -570,9 +878,15 @@ fn can_optimize_connection(
   side_effects_state_map: &IdentifierMap<ConnectionState>,
   star_passthrough_targets: &IdentifierMap<ModuleIdentifier>,
   module_graph: &ModuleGraph,
+  side_effects_state_artifact: &SideEffectsStateArtifact,
   exports_info_artifact: &ExportsInfoArtifact,
 ) -> Option<SideEffectsDoOptimize> {
   let original_module = connection.original_module_identifier?;
+  if side_effects_state_artifact
+    .is_side_effects_preserved(connection.module_identifier(), &original_module)
+  {
+    return None;
+  }
   let dependency_id = connection.dependency_id;
   let dep = module_graph.dependency_by_id(&dependency_id);
 
@@ -583,7 +897,9 @@ fn can_optimize_connection(
     // so they follow the connection once it is updated and need no move.
     let mut target_module = *connection.module_identifier();
     let mut hops = 0;
-    while let Some(next) = star_passthrough_targets.get(&target_module) {
+    while !side_effects_state_artifact.is_side_effects_preserved(&target_module, &original_module)
+      && let Some(next) = star_passthrough_targets.get(&target_module)
+    {
       if hops == star_passthrough_targets.len() {
         return None;
       }
@@ -608,6 +924,7 @@ fn can_optimize_connection(
 
     let resolve_filter = |target: &ResolvedExportInfoTarget| {
       side_effects_state_map[&target.module] == ConnectionState::Active(false)
+        && !side_effects_state_artifact.is_side_effects_preserved(&target.module, &original_module)
     };
     let target = can_move_target(
       &export_info,
@@ -653,6 +970,7 @@ fn can_optimize_connection(
 
     let resolve_filter = |target: &ResolvedExportInfoTarget| {
       side_effects_state_map[&target.module] == ConnectionState::Active(false)
+        && !side_effects_state_artifact.is_side_effects_preserved(&target.module, &original_module)
     };
     let Some(GetTargetResult::Target(target)) = get_target(
       &export_info,

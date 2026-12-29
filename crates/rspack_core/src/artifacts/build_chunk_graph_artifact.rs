@@ -88,6 +88,11 @@ impl BuildChunkGraphArtifact {
 
     let module_graph = this_compilation.get_module_graph();
     let mut affected_modules = mutations.get_affected_modules_with_module_graph(module_graph);
+    for mutation in mutations.iter() {
+      if let Mutation::ModuleConnectionsUpdate { module } = mutation {
+        affected_modules.insert(*module);
+      }
+    }
     let previous_modules_map = &this_compilation
       .build_chunk_graph_artifact
       .code_splitter

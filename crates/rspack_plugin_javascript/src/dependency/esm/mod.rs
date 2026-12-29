@@ -14,11 +14,16 @@ mod import_meta_rsc_dependency;
 mod import_weak_dependency;
 mod provide_dependency;
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, hash::Hash};
 
 use arrayvec::ArrayString;
-use rspack_core::{DependencyCategory, ImportAttributes, ImportPhase, ResourceIdentifier};
-use rspack_util::sort::SortExt;
+use rspack_core::{
+  ChunkGraph, Compilation, DependencyCategory, ImportAttributes, ImportPhase,
+  ModuleGraphConnection, ResourceIdentifier, RuntimeSpec, is_module_side_effect_free_annotation,
+};
+use rspack_hash::RspackHasher;
+use rspack_intern::Atom;
+use rspack_util::{identifier::make_paths_relative, sort::SortExt};
 
 pub(crate) use self::esm_import_specifier_dependency::import_specifier_conditions;
 pub use self::{
@@ -56,6 +61,50 @@ pub use self::{
   import_weak_dependency::{ImportWeakDependency, ImportWeakDependencyTemplate},
   provide_dependency::{ProvideDependency, ProvideDependencyTemplate},
 };
+
+pub(super) fn hash_esm_connection(
+  conn: &ModuleGraphConnection,
+  ids: Option<&[Atom]>,
+  hasher: &mut RspackHasher,
+  compilation: &Compilation,
+  runtime: Option<&RuntimeSpec>,
+) {
+  let module_graph = compilation.get_module_graph();
+  let target_id = conn.module_identifier();
+  let active_state = conn.active_state(
+    module_graph,
+    runtime,
+    &compilation.module_graph_cache_artifact,
+    &compilation
+      .build_module_graph_artifact
+      .side_effects_state_artifact,
+    &compilation.exports_info_artifact,
+  );
+  active_state.hash(hasher);
+  if active_state.is_false() {
+    return;
+  }
+  if let Some(ids) = ids {
+    if let Some(id) = ChunkGraph::get_module_id(&compilation.module_ids_artifact, *target_id) {
+      0u8.hash(hasher);
+      id.hash(hasher);
+    } else {
+      1u8.hash(hasher);
+      make_paths_relative(compilation.options.context.as_str(), target_id.as_str()).hash(hasher);
+    }
+    ids.hash(hasher);
+  }
+  if compilation.options.output.module
+    && let Some(target_module) = module_graph.module_by_identifier(target_id)
+  {
+    is_module_side_effect_free_annotation(
+      compilation,
+      target_module.as_ref(),
+      conn.original_module_identifier.as_ref(),
+    )
+    .hash(hasher);
+  }
+}
 
 pub fn create_resource_identifier_for_esm_dependency(
   request: &str,

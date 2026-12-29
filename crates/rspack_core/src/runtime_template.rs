@@ -23,9 +23,9 @@ use crate::{
   DependenciesBlock, DependencyId, DependencyType, Environment, ExportsArgument,
   ExportsInfoArtifact, ExportsType, FakeNamespaceObjectMode, ImportPhase, InitFragment,
   InitFragmentExt, InitFragmentKey, InitFragmentStage, Module, ModuleArgument, ModuleGraph,
-  ModuleGraphCacheArtifact, ModuleId, NormalInitFragment, PathInfo, RuntimeCondition,
-  RuntimeGlobals, RuntimeSpec, UsedName, compile_boolean_matcher_from_lists, contextify,
-  escape_comment, property_access, render_comment,
+  ModuleGraphCacheArtifact, ModuleId, ModuleIdentifier, NormalInitFragment, PathInfo,
+  RuntimeCondition, RuntimeGlobals, RuntimeSpec, UsedName, compile_boolean_matcher_from_lists,
+  contextify, escape_comment, property_access, render_comment,
   runtime_globals::{
     RuntimeVariable, rspack_export_runtime_variable_name, rspack_runtime_variable_name,
     runtime_globals_to_string, runtime_variable_name,
@@ -872,6 +872,39 @@ pub fn get_outgoing_async_modules(
   set
 }
 
+pub fn is_module_side_effect_free_annotation(
+  compilation: &Compilation,
+  module: &dyn Module,
+  origin_module: Option<&ModuleIdentifier>,
+) -> bool {
+  if !compilation.options.output.module {
+    return false;
+  }
+  let side_effects = &compilation
+    .build_module_graph_artifact
+    .side_effects_state_artifact;
+  let id = module.identifier();
+  let preserved = match origin_module {
+    Some(origin) => side_effects.is_side_effects_preserved(&id, origin),
+    None => side_effects.has_any_side_effects_preservation(&id),
+  };
+  if preserved {
+    return false;
+  }
+  let state = side_effects
+    .module_evaluation_side_effects_state(&id)
+    .unwrap_or_else(|| {
+      module.get_side_effects_connection_state(
+        compilation.get_module_graph(),
+        &compilation.module_graph_cache_artifact,
+        side_effects,
+        &mut Default::default(),
+        &mut Default::default(),
+      )
+    });
+  state.is_false()
+}
+
 #[derive(Debug)]
 pub struct ModuleCodeTemplate {
   compiler_options: Arc<CompilerOptions>,
@@ -1259,25 +1292,9 @@ impl ModuleCodeTemplate {
     &self,
     compilation: &Compilation,
     module: &dyn Module,
+    origin_module: Option<&ModuleIdentifier>,
   ) -> &'static str {
-    if !self.compiler_options.output.module {
-      return "";
-    }
-    let side_effects = &compilation
-      .build_module_graph_artifact
-      .side_effects_state_artifact;
-    let state = side_effects
-      .module_evaluation_side_effects_state(&module.identifier())
-      .unwrap_or_else(|| {
-        module.get_side_effects_connection_state(
-          compilation.get_module_graph(),
-          &compilation.module_graph_cache_artifact,
-          side_effects,
-          &mut Default::default(),
-          &mut Default::default(),
-        )
-      });
-    if state.is_false() {
+    if is_module_side_effect_free_annotation(compilation, module, origin_module) {
       "/*#__PURE__*/ "
     } else {
       ""
@@ -1474,7 +1491,11 @@ impl ModuleCodeTemplate {
       return (import_content, false);
     }
 
-    let annotation = self.module_side_effects_annotation(compilation, target_module.as_ref());
+    let annotation = self.module_side_effects_annotation(
+      compilation,
+      target_module.as_ref(),
+      Some(&module.identifier()),
+    );
     let require = self.render_runtime_globals_str(&RuntimeGlobals::REQUIRE);
     let import_content = concat_string!(
       "/* import */ ",

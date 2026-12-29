@@ -33,6 +33,7 @@ impl fmt::Display for Mutations {
 pub enum Mutation {
   ModuleAdd { module: ModuleIdentifier },
   ModuleUpdate { module: ModuleIdentifier },
+  ModuleConnectionsUpdate { module: ModuleIdentifier },
   ModuleRemove { module: ModuleIdentifier },
   DependencyUpdate { dependency: DependencyId },
   ModuleSetAsync { module: ModuleIdentifier },
@@ -51,6 +52,9 @@ impl fmt::Display for Mutation {
     match self {
       Mutation::ModuleAdd { module } => write!(f, "add module {module}"),
       Mutation::ModuleUpdate { module } => write!(f, "update module {module}"),
+      Mutation::ModuleConnectionsUpdate { module } => {
+        write!(f, "update connections module {module}")
+      }
       Mutation::ModuleRemove { module } => write!(f, "remove module {module}"),
       Mutation::DependencyUpdate { dependency } => {
         write!(f, "update dependency {}", dependency.as_u32())
@@ -143,7 +147,7 @@ impl Mutations {
         let mut transitive_visited = IdentifierSet::default();
         for mutation in self.iter() {
           match mutation {
-            Mutation::ModuleSetAsync { module } => {
+            Mutation::ModuleSetAsync { module } | Mutation::ModuleConnectionsUpdate { module } => {
               modules.insert(*module);
             }
             Mutation::ModuleSetId { module } => {
